@@ -27,8 +27,10 @@ class FaissVectorStore:
         target_dir = persist_dir or os.getenv("FAISS_PERSIST_DIR", "faiss_store")
         persist_path = Path(target_dir)
         if not persist_path.is_absolute():
-            project_root = Path(__file__).resolve().parent.parent.parent
-            persist_path = project_root / target_dir
+            # Anchor to repo root (AgenticApp/), one level above backend/
+            # Path(__file__) = backend/src/chatbot/vectorstore.py → .parent×4 = AgenticApp/
+            repo_root = Path(__file__).resolve().parent.parent.parent.parent
+            persist_path = repo_root / target_dir
         self.persist_dir = str(persist_path.resolve())
         os.makedirs(self.persist_dir, exist_ok=True)
 
