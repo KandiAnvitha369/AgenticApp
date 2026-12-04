@@ -2,8 +2,8 @@
   "family": "rag-chatbot-web",
   "networkMode": "awsvpc",
   "requiresCompatibilities": ["FARGATE"],
-  "cpu": "1024",
-  "memory": "3072",
+  "cpu": "512",
+  "memory": "1024",
   "executionRoleArn": "arn:aws:iam::377074487303:role/ecsTaskExecutionRole",
   "taskRoleArn": "arn:aws:iam::377074487303:role/ecsTaskRole",
 
@@ -33,18 +33,20 @@
         "uvicorn", "chatbot.api:app", "--host", "0.0.0.0", "--port", "8000"
       ],
       "environment": [
-        { "name": "FAISS_PERSIST_DIR",  "value": "/mnt/efs/faiss_store" },
-        { "name": "ENV",               "value": "production" },
-        { "name": "PYTHONPATH",         "value": "/app/src" },
-        { "name": "PYTHONUNBUFFERED",   "value": "1" }
+        { "name": "AWS_REGION",             "value": "ap-southeast-2" },
+        { "name": "BEDROCK_LLM_MODEL",      "value": "amazon.nova-lite-v1:0" },
+        { "name": "EMBEDDING_SERVICE_URL",  "value": "http://embedding-service.rag-chatbot.local:8001" },
+        { "name": "EMBEDDING_DIMS",         "value": "384" },
+        { "name": "FAISS_PERSIST_DIR",      "value": "/mnt/efs/faiss_store" },
+        { "name": "BUILD_INDEX_ON_STARTUP", "value": "false" },
+        { "name": "CORS_ORIGINS",           "value": "*" },
+        { "name": "ENV",                    "value": "production" },
+        { "name": "PYTHONPATH",             "value": "/app/src" },
+        { "name": "PYTHONUNBUFFERED",       "value": "1" }
       ],
       "secrets": [
-        { "name": "GROQ_API_KEY",            "valueFrom": "arn:aws:ssm:ap-southeast-2:377074487303:parameter/rag-chatbot/GROQ_API_KEY" },
-        { "name": "ADMIN_API_KEY",            "valueFrom": "arn:aws:ssm:ap-southeast-2:377074487303:parameter/rag-chatbot/ADMIN_API_KEY" },
-        { "name": "AWS_ACCESS_KEY_ID",        "valueFrom": "arn:aws:ssm:ap-southeast-2:377074487303:parameter/rag-chatbot/AWS_ACCESS_KEY_ID" },
-        { "name": "AWS_SECRET_ACCESS_KEY",    "valueFrom": "arn:aws:ssm:ap-southeast-2:377074487303:parameter/rag-chatbot/AWS_SECRET_ACCESS_KEY" },
-        { "name": "S3_BUCKET_NAME",           "valueFrom": "arn:aws:ssm:ap-southeast-2:377074487303:parameter/rag-chatbot/S3_BUCKET_NAME" },
-        { "name": "SQS_QUEUE_URL",            "valueFrom": "arn:aws:ssm:ap-southeast-2:377074487303:parameter/rag-chatbot/SQS_QUEUE_URL" }
+        { "name": "ADMIN_API_KEY",  "valueFrom": "arn:aws:ssm:ap-southeast-2:377074487303:parameter/rag-chatbot/ADMIN_API_KEY" },
+        { "name": "S3_BUCKET_NAME", "valueFrom": "arn:aws:ssm:ap-southeast-2:377074487303:parameter/rag-chatbot/S3_BUCKET_NAME" }
       ],
       "mountPoints": [
         {
@@ -58,7 +60,7 @@
         "interval": 30,
         "timeout": 10,
         "retries": 3,
-        "startPeriod": 90
+        "startPeriod": 30
       },
       "logConfiguration": {
         "logDriver": "awslogs",

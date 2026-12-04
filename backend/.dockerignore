@@ -18,6 +18,13 @@ faiss_store/
 .venv/
 venv/
 
-# Ignore build artifacts
+# Ignore build artifacts and local-only files
 *.lock
+*.bat
+*.md
+pyproject.toml
+pyrefly.toml
+.python-version
+src/3.1
+Dockerfile
 notebook/

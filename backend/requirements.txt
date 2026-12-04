@@ -1,13 +1,8 @@
-# ── Core LangChain stack ──────────────────────────────────────────────────────
-langchain
-langchain-core
+# ── LangChain stack (only used modules; langchain-core is installed transitively) ──
 langchain-community
 langchain-text-splitters
 
-# ── AWS: Bedrock LLM + Embeddings + S3 + SQS ─────────────────────────────────
-# langchain-aws provides ChatBedrock and BedrockEmbeddings wrappers.
-# boto3 handles all underlying Bedrock Runtime, S3, and SQS calls.
-# No model weights are downloaded — inference runs in AWS.
+# ── AWS: Bedrock LLM + S3 ─────────────────────────────────────────────────────
 langchain-aws
 boto3
 

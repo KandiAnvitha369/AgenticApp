@@ -1,14 +1,11 @@
 #!/usr/bin/env bash
 # =============================================================================
-# deploy.sh — Build, push, and deploy the RAG Chatbot to AWS ECS with EFS
+# deploy.sh — Build, push to ECR, and deploy all services to AWS ECS
 # =============================================================================
 # Prerequisites:
 #   - AWS CLI v2 configured with correct credentials
-#   - Docker installed and running
-#   - ECR repository created:  rag-chatbot
-#   - ECS cluster created
-#   - SSM parameters stored (see README)
-#   - EFS file system fs-003e4c4a500b481ba exists with mount targets in ECS subnets
+#   - Docker installed and running (with buildx/amd64 support)
+#   - ECS cluster, services, CloudWatch log groups, SSM parameters, and EFS set up
 # =============================================================================
 
 set -euo pipefail
@@ -16,86 +13,91 @@ set -euo pipefail
 # ---- Configuration ----
 AWS_ACCOUNT_ID="377074487303"
 AWS_REGION="ap-southeast-2"
-ECR_REPO="rag-chatbot"
-ECS_CLUSTER="rag-chatbot-cluster"       # <-- Set your ECS cluster name
-WEB_SERVICE="rag-chatbot-web-svc"       # <-- Set your ECS web service name
-WORKER_SERVICE="rag-chatbot-worker-svc" # <-- Set your ECS worker service name
+ECS_CLUSTER="rag-chatbot-cluster"
 
-ECR_URI="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/${ECR_REPO}"
+WEB_REPO="rag-chatbot"
+WORKER_REPO="rag-chatbot-worker"
+EMBEDDING_REPO="rag-chatbot-embedding"
+FRONTEND_REPO="rag-chatbot-frontend"
+
+WEB_SERVICE="rag-chatbot-web-svc"
+WORKER_SERVICE="rag-chatbot-worker-svc"
+EMBEDDING_SERVICE="rag-chatbot-embedding-svc"
+FRONTEND_SERVICE="rag-chatbot-frontend-svc"
+
+# Set VITE_API_URL to your deployed Backend ALB/API URL before running:
+VITE_API_URL="${VITE_API_URL:-http://localhost:8000}"
+
+ECR_REGISTRY="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-INFRA_DIR="${SCRIPT_DIR}/../infra/ecs"
+INFRA_DIR="${SCRIPT_DIR}/infra/ecs"
+
+ensure_ecr_repo() {
+  local repo="$1"
+  if ! aws ecr describe-repositories --repository-names "${repo}" --region "${AWS_REGION}" >/dev/null 2>&1; then
+    echo "  -> Creating ECR repository '${repo}'..."
+    aws ecr create-repository --repository-name "${repo}" --region "${AWS_REGION}" >/dev/null
+  fi
+}
 
 echo "============================================="
-echo " RAG Chatbot — ECS Deployment"
+echo " RAG Chatbot — ECR Build & ECS Deployment"
 echo "============================================="
 
 # ---- Step 1: Authenticate Docker with ECR ----
 echo ""
-echo "[1/6] Authenticating Docker with ECR..."
+echo "[1/6] Authenticating Docker with ECR (${ECR_REGISTRY})..."
 aws ecr get-login-password --region "${AWS_REGION}" \
-  | docker login --username AWS --password-stdin "${ECR_URI}"
+  | docker login --username AWS --password-stdin "${ECR_REGISTRY}"
 
-# ---- Step 2: Build Docker image ----
+# ---- Step 2: Ensure ECR repositories exist ----
 echo ""
-echo "[2/6] Building Docker image..."
-docker build -t "${ECR_REPO}:latest" ./backend/
+echo "[2/6] Verifying ECR repositories..."
+for repo in "${WEB_REPO}" "${WORKER_REPO}" "${EMBEDDING_REPO}" "${FRONTEND_REPO}"; do
+  ensure_ecr_repo "${repo}"
+done
 
-# ---- Step 3: Tag and push to ECR ----
+# ---- Step 3: Build Docker images for linux/amd64 ----
 echo ""
-echo "[3/6] Pushing image to ECR..."
-docker tag "${ECR_REPO}:latest" "${ECR_URI}:latest"
-docker push "${ECR_URI}:latest"
+echo "[3/6] Building Docker images..."
+docker build --platform linux/amd64 -t "${ECR_REGISTRY}/${WEB_REPO}:latest" "${SCRIPT_DIR}/backend"
+docker build --platform linux/amd64 -t "${ECR_REGISTRY}/${WORKER_REPO}:latest" "${SCRIPT_DIR}/consumer"
+docker build --platform linux/amd64 -t "${ECR_REGISTRY}/${EMBEDDING_REPO}:latest" "${SCRIPT_DIR}/services/embedding-service"
+docker build --platform linux/amd64 --build-arg "VITE_API_URL=${VITE_API_URL}" -t "${ECR_REGISTRY}/${FRONTEND_REPO}:latest" "${SCRIPT_DIR}/frontend"
 
-# ---- Step 4: Register ECS Task Definitions ----
+# ---- Step 4: Push images to ECR ----
 echo ""
-echo "[4/6] Registering ECS task definitions..."
+echo "[4/6] Pushing images to ECR..."
+docker push "${ECR_REGISTRY}/${WEB_REPO}:latest"
+docker push "${ECR_REGISTRY}/${WORKER_REPO}:latest"
+docker push "${ECR_REGISTRY}/${EMBEDDING_REPO}:latest"
+docker push "${ECR_REGISTRY}/${FRONTEND_REPO}:latest"
 
-echo "  -> Web task definition..."
-aws ecs register-task-definition \
-  --cli-input-json "file://${INFRA_DIR}/task-def-web.json" \
-  --region "${AWS_REGION}" > /dev/null
-
-echo "  -> Worker task definition..."
-aws ecs register-task-definition \
-  --cli-input-json "file://${INFRA_DIR}/task-def-worker.json" \
-  --region "${AWS_REGION}" > /dev/null
-
-# ---- Step 5: Update ECS Services ----
+# ---- Step 5: Register ECS Task Definitions ----
 echo ""
-echo "[5/6] Updating ECS services to use new task definitions..."
+echo "[5/6] Registering ECS task definitions..."
+for td in task-def-embedding.json task-def-web.json task-def-worker.json task-def-frontend.json; do
+  echo "  -> Registering ${td}..."
+  aws ecs register-task-definition \
+    --cli-input-json "file://${INFRA_DIR}/${td}" \
+    --region "${AWS_REGION}" >/dev/null
+done
 
-echo "  -> Updating web service..."
-aws ecs update-service \
-  --cluster "${ECS_CLUSTER}" \
-  --service "${WEB_SERVICE}" \
-  --task-definition rag-chatbot-web \
-  --force-new-deployment \
-  --region "${AWS_REGION}" > /dev/null
-
-echo "  -> Updating worker service..."
-aws ecs update-service \
-  --cluster "${ECS_CLUSTER}" \
-  --service "${WORKER_SERVICE}" \
-  --task-definition rag-chatbot-worker \
-  --force-new-deployment \
-  --region "${AWS_REGION}" > /dev/null
-
-# ---- Step 6: Wait for stability ----
+# ---- Step 6: Update ECS Services ----
 echo ""
-echo "[6/6] Waiting for services to stabilize..."
-echo "  (This may take 2-5 minutes...)"
+echo "[6/6] Updating ECS services..."
+aws ecs update-service --cluster "${ECS_CLUSTER}" --service "${EMBEDDING_SERVICE}" --task-definition rag-chatbot-embedding --force-new-deployment --region "${AWS_REGION}" >/dev/null
+aws ecs update-service --cluster "${ECS_CLUSTER}" --service "${WEB_SERVICE}" --task-definition rag-chatbot-web --force-new-deployment --region "${AWS_REGION}" >/dev/null
+aws ecs update-service --cluster "${ECS_CLUSTER}" --service "${WORKER_SERVICE}" --task-definition rag-chatbot-worker --force-new-deployment --region "${AWS_REGION}" >/dev/null
+aws ecs update-service --cluster "${ECS_CLUSTER}" --service "${FRONTEND_SERVICE}" --task-definition rag-chatbot-frontend --force-new-deployment --region "${AWS_REGION}" >/dev/null
 
+echo "  Waiting for services to stabilize..."
 aws ecs wait services-stable \
   --cluster "${ECS_CLUSTER}" \
-  --services "${WEB_SERVICE}" "${WORKER_SERVICE}" \
+  --services "${EMBEDDING_SERVICE}" "${WEB_SERVICE}" "${WORKER_SERVICE}" "${FRONTEND_SERVICE}" \
   --region "${AWS_REGION}"
 
 echo ""
 echo "============================================="
 echo " Deployment complete!"
-echo "============================================="
-echo " Web Service:    ${WEB_SERVICE}"
-echo " Worker Service: ${WORKER_SERVICE}"
-echo " EFS Volume:     fs-003e4c4a500b481ba:/faiss_store"
-echo " ECR Image:      ${ECR_URI}:latest"
 echo "============================================="

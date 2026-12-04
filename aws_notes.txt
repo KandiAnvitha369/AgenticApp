@@ -11,10 +11,12 @@ aws configure
 Tip: You can deliver temporary credentials to the AWS CLI using your AWS Console session by running the command 'aws login'.
 
 
-AWS Access Key : 
-AWS Secret Access Key : 
+
+AWS Access Key : AKIAVPS3ECADYPEWSQTV
+AWS Secret Access Key :
 Default region : ap-southeast-2
 Default ouput format : json
+ 
 
 
 

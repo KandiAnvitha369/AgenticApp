@@ -22,8 +22,9 @@
         "uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8001"
       ],
       "environment": [
-        { "name": "MODEL_NAME", "value": "all-MiniLM-L6-v2" },
-        { "name": "PORT",       "value": "8001" }
+        { "name": "MODEL_NAME",     "value": "all-MiniLM-L6-v2" },
+        { "name": "PORT",           "value": "8001" },
+        { "name": "HF_HUB_OFFLINE", "value": "1" }
       ],
       "healthCheck": {
         "command": ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8001/health')\" || exit 1"],

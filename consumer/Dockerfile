@@ -2,10 +2,10 @@
 # Multi-Stage Optimized Dockerfile for Autonomous SQS Consumer Worker
 #
 # Listens to SQS queue, downloads files from S3, parses documents,
-# generates embeddings (via embedding-service / Bedrock), and updates FAISS index on EFS.
+# calls the embedding microservice, and updates the FAISS index on EFS.
 #
-# Build command (from project root):
-#   docker build -f consumer/Dockerfile -t rag-chatbot-worker:latest .
+# Build command (from consumer/ directory):
+#   docker build -t rag-chatbot-worker:latest .
 # ==============================================================================
 
 # ------------------------------------------------------------------------------
@@ -27,11 +27,12 @@ ENV PATH="/opt/venv/bin:$PATH" \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1
 
-COPY consumer/requirements.txt requirements.txt
+COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Strip bytecode caches
-RUN find /opt/venv -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true
+# Strip bytecode caches to keep venv lean
+RUN find /opt/venv -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true \
+    && find /opt/venv -type f \( -name "*.pyc" -o -name "*.pyo" \) -delete 2>/dev/null || true
 
 
 # ------------------------------------------------------------------------------
@@ -41,7 +42,7 @@ FROM python:3.12-slim AS runner
 
 WORKDIR /app
 
-# Install runtime shared library needed by faiss-cpu for multi-threaded vector search
+# Runtime shared library needed by faiss-cpu for OpenMP vector search
 RUN apt-get update && apt-get install -y --no-install-recommends \
         libgomp1 \
     && rm -rf /var/lib/apt/lists/*
@@ -53,9 +54,12 @@ ENV PATH="/opt/venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     FAISS_PERSIST_DIR=/mnt/efs/faiss_store \
+    SQS_STAGING_DIR=/app/data/sqs_staging \
+    EMBEDDING_SERVICE_URL=http://localhost:8001 \
+    EMBEDDING_DIMS=384 \
     ENV=production
 
-# Security: Create non-root system user and group
+# Non-root system user and group
 RUN groupadd -g 10001 appgroup && \
     useradd -u 10001 -g appgroup -s /bin/false -m appuser
 
@@ -63,10 +67,15 @@ RUN groupadd -g 10001 appgroup && \
 RUN mkdir -p /mnt/efs/faiss_store /app/data/sqs_staging && \
     chown -R appuser:appgroup /mnt/efs/faiss_store /app/data
 
-# Copy consumer worker module ONLY (completely decoupled from backend)
-COPY --chown=appuser:appgroup consumer/ /app/consumer/
+# Copy only consumer Python modules (excludes .env, .venv, data, lockfiles)
+COPY --chown=appuser:appgroup \
+    __init__.py \
+    sqs_consumer.py \
+    loader.py \
+    embedding.py \
+    vectorstore.py \
+    /app/consumer/
 
 USER appuser
 
-# Continuous SQS polling loop
 CMD ["python", "-m", "consumer.sqs_consumer"]

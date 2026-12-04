@@ -1,0 +1,38 @@
+# Version control, IDE, and docs
+.git/
+.gitignore
+.vscode/
+*.md
+aws_notes.txt
+
+# Python caches and virtual environments
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.python-version
+
+# Local secrets & env files
+.env
+.env.*
+!.env.example
+
+# Local data, notebooks, and vector store
+data/
+**/data/
+faiss_store/
+notebook/
+
+# Node / frontend artifacts
+node_modules/
+**/node_modules/
+dist/
+**/dist/
+
+# Lockfiles, scripts, and tooling configs
+*.lock
+*.bat
+deploy.sh
+infra/
+pyrefly.toml

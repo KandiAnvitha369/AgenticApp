@@ -48,6 +48,14 @@ MAX_HISTORY_TURNS = 6  # last N messages sent back to the LLM
 state = {}
 
 
+def _get_synced_rag():
+    """Return the initialized RAGSearch instance after refreshing any updated on-disk index."""
+    rag = state.get("rag")
+    if rag is not None:
+        rag.vectorstore.reload_if_updated()
+    return rag
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Loads the embedding model + FAISS index once at startup (builds the index from S3/data if missing).
@@ -58,9 +66,12 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="SSC CGL RAG Chatbot", lifespan=lifespan)
 
+_cors_origins_raw = os.getenv("CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173")
+_cors_origins = [origin.strip() for origin in _cors_origins_raw.split(",") if origin.strip()]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_origins=_cors_origins,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -89,7 +100,7 @@ class ChatResponse(BaseModel):
 
 @app.get("/health")
 def health():
-    rag = state.get("rag")
+    rag = _get_synced_rag()
     has_index = rag is not None and rag.vectorstore.index is not None
     vector_count = len(rag.vectorstore.metadata) if (rag and rag.vectorstore.metadata) else 0
     return {
@@ -114,7 +125,7 @@ def list_documents():
         )
 
     total_size = sum(d["size_bytes"] for d in docs)
-    rag = state.get("rag")
+    rag = _get_synced_rag()
     vector_count = len(rag.vectorstore.metadata) if (rag and rag.vectorstore.metadata) else 0
 
     return {
@@ -155,18 +166,18 @@ async def upload_file(file: UploadFile = File(...)):
 
     size_bytes = destination.stat().st_size
 
-    # 2. Upload to S3 using boto3
+    # 2. Upload to S3 using boto3, then always clean up local temp file
     try:
         s3 = get_s3_service()
         s3.upload_file(destination, safe_filename)
     except Exception as e:
-        # Clean up local file if S3 upload fails
-        if destination.exists():
-            destination.unlink()
         raise HTTPException(
             status_code=500,
             detail=f"Failed to upload '{safe_filename}' to S3: {str(e)}",
         )
+    finally:
+        if destination.exists():
+            destination.unlink()
 
     return {
         "status": "success",
@@ -294,7 +305,7 @@ def reload_vectorstore(_auth: bool = Depends(verify_admin_key)):
 
 @app.post("/chat", response_model=ChatResponse)
 def chat(req: ChatRequest):
-    rag = state.get("rag")
+    rag = _get_synced_rag()
     if rag is None:
         raise HTTPException(status_code=503, detail="Model is still loading, try again shortly.")
     if rag.vectorstore.index is None:

@@ -35,6 +35,18 @@
         "elasticfilesystem:ClientRootAccess"
       ],
       "Resource": "arn:aws:elasticfilesystem:ap-southeast-2:377074487303:file-system/fs-003e4c4a500b481ba"
+    },
+    {
+      "Sid": "AllowBedrockInvoke",
+      "Effect": "Allow",
+      "Action": [
+        "bedrock:InvokeModel",
+        "bedrock:InvokeModelWithResponseStream"
+      ],
+      "Resource": [
+        "arn:aws:bedrock:*::foundation-model/*",
+        "arn:aws:bedrock:ap-southeast-2:377074487303:inference-profile/*"
+      ]
     }
   ]
 }

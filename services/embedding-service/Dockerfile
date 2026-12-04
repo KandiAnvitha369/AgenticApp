@@ -1,55 +1,56 @@
 # ==============================================================================
 # Multi-Stage Optimized Dockerfile for Embedding Microservice
-# Uses lightweight CPU-only PyTorch wheels (no 4GB+ CUDA bloat)
-# Final image size: ~1.2 GB
+# Uses CPU-only PyTorch wheels (no CUDA bloat) + pre-cached model weights
 # ==============================================================================
 
 # ------------------------------------------------------------------------------
-# Stage 1: Build Dependencies
+# Stage 1: Build Dependencies & Pre-cache Model
 # ------------------------------------------------------------------------------
 FROM python:3.12-slim AS builder
 
 WORKDIR /build
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        build-essential \
-    && rm -rf /var/lib/apt/lists/*
-
 RUN python -m venv /opt/venv
 ENV PATH="/opt/venv/bin:$PATH" \
     PIP_NO_CACHE_DIR=1 \
-    PIP_DISABLE_PIP_VERSION_CHECK=1
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    HF_HOME=/app/.cache/huggingface
 
 COPY requirements.txt .
-# Install CPU-only torch + sentence-transformers without CUDA dependencies
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Pre-download the default model into the image cache so cold starts are instant
+# Pre-download the default model into HF_HOME so cold starts are instant & offline-safe
 RUN python -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('all-MiniLM-L6-v2')"
 
-# Strip bytecode caches
-RUN find /opt/venv -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true
+# Strip bytecode caches to keep venv lean
+RUN find /opt/venv -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true \
+    && find /opt/venv -type f \( -name "*.pyc" -o -name "*.pyo" \) -delete 2>/dev/null || true
 
 
 # ------------------------------------------------------------------------------
-# Stage 2: Minimal Runtime Image
+# Stage 2: Minimal Non-Root Runtime Image
 # ------------------------------------------------------------------------------
 FROM python:3.12-slim AS runner
 
 WORKDIR /app
 
-# Copy virtualenv and cached HuggingFace model cache from builder
+RUN groupadd -g 10001 appgroup && \
+    useradd -u 10001 -g appgroup -s /bin/false -m appuser
+
 COPY --from=builder /opt/venv /opt/venv
-COPY --from=builder /root/.cache /root/.cache
+COPY --from=builder --chown=appuser:appgroup /app/.cache/huggingface /app/.cache/huggingface
 
 ENV PATH="/opt/venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
+    HF_HOME=/app/.cache/huggingface \
+    HF_HUB_OFFLINE=1 \
     MODEL_NAME=all-MiniLM-L6-v2 \
     PORT=8001
 
-# Copy application source
-COPY app.py .
+COPY --chown=appuser:appgroup app.py .
+
+USER appuser
 
 EXPOSE 8001
 

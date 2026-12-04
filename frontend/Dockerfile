@@ -23,9 +23,8 @@ ENV VITE_API_URL=${VITE_API_URL}
 # Copy application source code
 COPY . .
 
-# Build production bundle and purge npm cache
-RUN npm run build && \
-    rm -rf /root/.npm
+# Build production bundle
+RUN npm run build
 
 
 # ------------------------------------------------------------------------------

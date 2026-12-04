@@ -112,9 +112,16 @@ class FaissVectorStore:
     def save(self):
         faiss_path = os.path.join(self.persist_dir, "faiss.index")
         meta_path = os.path.join(self.persist_dir, "metadata.pkl")
-        faiss.write_index(self.index, faiss_path)
-        with open(meta_path, "wb") as f:
+        faiss_tmp = f"{faiss_path}.tmp"
+        meta_tmp = f"{meta_path}.tmp"
+        faiss.write_index(self.index, faiss_tmp)
+        with open(meta_tmp, "wb") as f:
             pickle.dump(self.metadata, f)
+        os.replace(faiss_tmp, faiss_path)
+        os.replace(meta_tmp, meta_path)
+        self.last_loaded_mtime = max(
+            os.path.getmtime(faiss_path), os.path.getmtime(meta_path)
+        )
         print(f"[INFO] Saved FAISS index ({self.index.ntotal} vectors) to {self.persist_dir}")
 
     def load(self) -> bool:
