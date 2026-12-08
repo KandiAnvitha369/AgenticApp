@@ -10,7 +10,10 @@ from pydantic import BaseModel, Field
 
 from chatbot.search import RAGSearch
 from chatbot.s3_service import get_s3_service
-from chatbot.data_loader import load_documents_from_paths
+from chatbot.data_loader import load_file
+from chatbot.session_store import CheckpointStore
+from chatbot.rag_graph import SessionRAGCoordinator
+from chatbot.vectorstore import compute_file_hash
 
 def verify_admin_key(x_admin_key: Optional[str] = Header(None, alias="X-Admin-Key")):
     """
@@ -49,18 +52,41 @@ state = {}
 
 
 def _get_synced_rag():
-    """Return the initialized RAGSearch instance after refreshing any updated on-disk index."""
-    rag = state.get("rag")
-    if rag is not None:
-        rag.vectorstore.reload_if_updated()
-    return rag
+    """Return the initialized RAGSearch instance (pgvector is shared live across workers)."""
+    return state.get("rag")
+
+
+def _get_coordinator() -> SessionRAGCoordinator:
+    coord = state.get("coordinator")
+    if coord is None:
+        raise HTTPException(status_code=503, detail="Session coordinator is still initializing.")
+    return coord
+
+
+def _get_store() -> CheckpointStore:
+    store = state.get("store")
+    if store is None:
+        raise HTTPException(status_code=503, detail="Checkpoint store is still initializing.")
+    return store
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Loads the embedding model + FAISS index once at startup (builds the index from S3/data if missing).
-    state["rag"] = RAGSearch()
+    # Initialize Postgres checkpoint store + shared pgvector store + Bedrock LLM
+    store = CheckpointStore()
+    state["store"] = store
+    state["rag"] = RAGSearch(pool=store.pool)
+    state["coordinator"] = SessionRAGCoordinator(
+        rag_provider=_get_synced_rag,
+        store=store,
+        system_prompt=SYSTEM_PROMPT,
+        max_history_turns=MAX_HISTORY_TURNS,
+    )
     yield
+    rag = state.get("rag")
+    if rag is not None:
+        rag.vectorstore.close()
+    store.close()
     state.clear()
 
 
@@ -85,35 +111,57 @@ class HistoryMessage(BaseModel):
 class ChatRequest(BaseModel):
     message: str = Field(..., min_length=1)
     top_k: int = Field(4, ge=1, le=10)
+    session_id: Optional[str] = None
+    checkpoint_id: Optional[str] = None
     history: List[HistoryMessage] = []
 
 
 class Source(BaseModel):
     text: str
-    distance: float  # FAISS L2 distance: lower = closer match
+    distance: float  # pgvector L2 distance: lower = closer match
 
 
 class ChatResponse(BaseModel):
+    session_id: str
+    checkpoint_id: Optional[str] = None
+    standalone_query: Optional[str] = None
     answer: str
     sources: List[Source]
+
+
+class SessionCreateRequest(BaseModel):
+    title: Optional[str] = None
+
+
+class SessionRenameRequest(BaseModel):
+    title: str = Field(..., min_length=1, max_length=120)
+
+
+class ForkRequest(BaseModel):
+    title: Optional[str] = None
 
 
 @app.get("/health")
 def health():
     rag = _get_synced_rag()
-    has_index = rag is not None and rag.vectorstore.index is not None
-    vector_count = len(rag.vectorstore.metadata) if (rag and rag.vectorstore.metadata) else 0
+    vector_count = rag.vectorstore.count_vectors() if rag else 0
+    has_index = rag is not None and vector_count > 0
+    store = state.get("store")
     return {
         "status": "ok" if rag else "starting",
         "index_ready": has_index,
         "vector_count": vector_count,
+        "vector_backend": "pgvector",
+        "checkpoint_backend": store.backend if store else None,
+        "db_connected": store.is_healthy() if store else False,
     }
 
 
 @app.get("/documents")
 def list_documents():
     """
-    List all documents currently stored in the AWS S3 knowledge base bucket.
+    List all documents stored in the AWS S3 knowledge base bucket, enriched with
+    pgvector indexing status and chunk counts from PostgreSQL.
     """
     try:
         s3 = get_s3_service()
@@ -124,9 +172,30 @@ def list_documents():
             detail=f"Failed to fetch documents from S3: {str(e)}",
         )
 
-    total_size = sum(d["size_bytes"] for d in docs)
     rag = _get_synced_rag()
-    vector_count = len(rag.vectorstore.metadata) if (rag and rag.vectorstore.metadata) else 0
+    registry_by_key = {}
+    vector_count = 0
+    if rag is not None:
+        vector_count = rag.vectorstore.count_vectors()
+        try:
+            registry_by_key = {
+                row["s3_key"]: row for row in rag.vectorstore.list_documents_registry()
+            }
+        except Exception as e:
+            print(f"[WARN] Failed to fetch document registry: {e}")
+
+    for doc in docs:
+        reg = registry_by_key.get(doc["key"]) or registry_by_key.get(doc["filename"])
+        if reg:
+            doc["status"] = reg["status"]
+            doc["chunk_count"] = reg["chunk_count"]
+            doc["file_hash"] = reg["file_hash"][:12]
+        else:
+            doc["status"] = "unindexed"
+            doc["chunk_count"] = 0
+            doc["file_hash"] = None
+
+    total_size = sum(d["size_bytes"] for d in docs)
 
     return {
         "documents": docs,
@@ -140,7 +209,10 @@ def list_documents():
 @app.post("/upload")
 async def upload_file(file: UploadFile = File(...)):
     """
-    Upload a document. The file is stored in AWS S3 (via boto3) and cached locally for indexing.
+    Upload a document with SHA-256 deduplication:
+      - Rejects identical content already in the knowledge base with HTTP 409 Conflict.
+      - For new files or edited versions of existing filenames, uploads to S3 and
+        registers a pending entry in PostgreSQL for incremental SQS chunk syncing.
     """
     project_root = Path(__file__).resolve().parent.parent.parent
     data_dir = project_root / "data"
@@ -157,41 +229,74 @@ async def upload_file(file: UploadFile = File(...)):
     safe_filename = Path(file.filename).name
     destination = data_dir / safe_filename
 
-    # 1. Save locally
     try:
-        with destination.open("wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to save file locally: {str(e)}")
+        # 1. Save locally and compute SHA-256 content hash
+        try:
+            with destination.open("wb") as buffer:
+                shutil.copyfileobj(file.file, buffer)
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"Failed to save file locally: {str(e)}")
 
-    size_bytes = destination.stat().st_size
+        size_bytes = destination.stat().st_size
+        file_hash = compute_file_hash(destination)
 
-    # 2. Upload to S3 using boto3, then always clean up local temp file
-    try:
-        s3 = get_s3_service()
-        s3.upload_file(destination, safe_filename)
-    except Exception as e:
-        raise HTTPException(
-            status_code=500,
-            detail=f"Failed to upload '{safe_filename}' to S3: {str(e)}",
-        )
+        rag = _get_synced_rag()
+        is_update = False
+        if rag is not None:
+            existing_by_hash = rag.vectorstore.get_document_by_hash(file_hash)
+            if existing_by_hash is not None:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"Duplicate file: '{safe_filename}' already exists in the knowledge base "
+                        f"(matches '{existing_by_hash['filename']}', SHA-256: {file_hash[:12]}...)."
+                    ),
+                )
+            existing_by_key = rag.vectorstore.get_document_by_key(safe_filename)
+            is_update = existing_by_key is not None
+
+        # 2. Upload to S3 using boto3
+        try:
+            s3 = get_s3_service()
+            s3.upload_file(destination, safe_filename)
+        except Exception as e:
+            raise HTTPException(
+                status_code=500,
+                detail=f"Failed to upload '{safe_filename}' to S3: {str(e)}",
+            )
+
+        # 3. Record pending document state in PostgreSQL so consumer/UI track it
+        if rag is not None:
+            rag.vectorstore.register_pending_upload(
+                s3_key=safe_filename,
+                filename=safe_filename,
+                file_hash=file_hash,
+                size_bytes=size_bytes,
+            )
+
+        action_label = "updated version uploaded" if is_update else "uploaded"
+        return {
+            "status": "success",
+            "filename": safe_filename,
+            "size_bytes": size_bytes,
+            "file_hash": file_hash,
+            "is_update": is_update,
+            "s3_bucket": s3.bucket_name,
+            "message": (
+                f"'{safe_filename}' ({action_label}) to S3 bucket '{s3.bucket_name}' successfully. "
+                "Incremental chunk indexing has been queued."
+            ),
+        }
     finally:
         if destination.exists():
             destination.unlink()
-
-    return {
-        "status": "success",
-        "filename": safe_filename,
-        "size_bytes": size_bytes,
-        "s3_bucket": s3.bucket_name,
-        "message": f"'{safe_filename}' uploaded to S3 bucket '{s3.bucket_name}' successfully.",
-    }
 
 
 @app.post("/rebuild-vectorstore")
 def rebuild_vectorstore():
     """
-    Sync all files from AWS S3 storage, parse documents, and rebuild the vector store.
+    Sync all files from AWS S3 storage and incrementally synchronize chunks into pgvector.
+    Unchanged files/chunks are skipped or reused; only edited/new chunks are embedded.
     """
     rag = state.get("rag")
     if rag is None:
@@ -201,7 +306,6 @@ def rebuild_vectorstore():
     data_dir = project_root / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. Sync files from S3 bucket to local repository directory
     try:
         s3 = get_s3_service()
         synced_files = s3.sync_s3_to_local(data_dir)
@@ -214,29 +318,66 @@ def rebuild_vectorstore():
             detail=f"No documents found in S3 bucket '{s3.bucket_name}' to index. Upload documents first.",
         )
 
-    # 2. Load and parse the synced S3 documents
     try:
-        docs = load_documents_from_paths(synced_files)
-        if not docs:
+        deleted_docs = rag.vectorstore.delete_missing_documents([fp.name for fp in synced_files])
+        total_embedded = 0
+        total_reused = 0
+        total_deleted_chunks = 0
+        skipped_files = 0
+        processed_docs = 0
+
+        for fp in synced_files:
+            file_hash = compute_file_hash(fp)
+            size_bytes = fp.stat().st_size
+            existing = rag.vectorstore.get_document_by_key(fp.name)
+            if existing and existing["status"] == "indexed" and existing["file_hash"] == file_hash:
+                skipped_files += 1
+                total_reused += existing["chunk_count"]
+                continue
+
+            docs = load_file(fp)
+            if not docs:
+                continue
+            processed_docs += len(docs)
+            stats = rag.vectorstore.sync_document_chunks(
+                s3_key=fp.name,
+                filename=fp.name,
+                file_hash=file_hash,
+                size_bytes=size_bytes,
+                raw_documents=docs,
+            )
+            total_embedded += stats["embedded_chunks"]
+            total_reused += stats["reused_chunks"]
+            total_deleted_chunks += stats["deleted_chunks"]
+
+        vector_count = rag.vectorstore.count_vectors()
+        if vector_count == 0:
             raise HTTPException(
                 status_code=400,
                 detail="No readable content found in synced S3 documents to index.",
             )
 
-        # 3. Build and persist FAISS index
-        rag.vectorstore.build_from_documents(docs)
-        vector_count = len(rag.vectorstore.metadata) if rag.vectorstore.metadata else 0
         return {
             "status": "success",
-            "message": f"Vector store successfully synced and rebuilt from S3 ({len(synced_files)} files).",
-            "document_count": len(docs),
+            "message": (
+                f"Vector store synced from S3 ({len(synced_files)} files: "
+                f"{skipped_files} unchanged, {total_embedded} chunks embedded, "
+                f"{total_reused} chunks reused, {total_deleted_chunks} stale chunks removed)."
+            ),
+            "document_count": len(synced_files),
+            "parsed_pages": processed_docs,
             "vector_count": vector_count,
+            "embedded_chunks": total_embedded,
+            "reused_chunks": total_reused,
+            "deleted_chunks": total_deleted_chunks,
+            "deleted_documents": deleted_docs,
+            "skipped_files": skipped_files,
             "s3_bucket": s3.bucket_name,
         }
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to rebuild vector store: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Failed to sync vector store: {str(e)}")
 
 
 @app.post("/process-sqs-jobs", tags=["Admin/Debug"])
@@ -252,17 +393,13 @@ def process_sqs_jobs(
     """
     try:
         from consumer.sqs_consumer import SQSConsumer
+
         rag = state.get("rag")
         vectorstore = rag.vectorstore if rag else None
 
         consumer = SQSConsumer(vectorstore=vectorstore)
         processed = consumer.poll_messages(max_messages=max_messages, wait_time_seconds=5)
-
-        # Reload vectorstore into memory if new items were indexed
-        if processed > 0 and rag:
-            rag.vectorstore.load()
-
-        total_vectors = len(rag.vectorstore.metadata) if (rag and rag.vectorstore.metadata) else 0
+        total_vectors = rag.vectorstore.count_vectors() if rag else 0
 
         return {
             "status": "success",
@@ -272,7 +409,7 @@ def process_sqs_jobs(
         }
     except (ImportError, Exception) as e:
         rag = state.get("rag")
-        total_vectors = len(rag.vectorstore.metadata) if (rag and rag.vectorstore and rag.vectorstore.metadata) else 0
+        total_vectors = rag.vectorstore.count_vectors() if rag else 0
         return {
             "status": "decoupled",
             "message": f"SQS consumer runs as an independent ECS worker (rag-chatbot-worker). Local trigger notice: {e}",
@@ -284,23 +421,103 @@ def process_sqs_jobs(
 def reload_vectorstore(_auth: bool = Depends(verify_admin_key)):
     """
     [ADMIN / INTERNAL DEBUG ONLY]
-    Forces the API container to reload the FAISS index and metadata
-    from the shared Amazon EFS storage volume into memory.
+    Verifies PostgreSQL pgvector connectivity and returns current vector count.
     Requires header: 'X-Admin-Key: <ADMIN_API_KEY>'
     """
     rag = state.get("rag")
     if not rag:
         raise HTTPException(status_code=503, detail="RAG system is not initialized.")
 
-    success = rag.vectorstore.load()
-    vector_count = len(rag.vectorstore.metadata) if (rag and rag.vectorstore.metadata) else 0
-
+    vector_count = rag.vectorstore.count_vectors()
     return {
-        "status": "success" if success else "failed",
-        "message": "Vector store reloaded from storage.",
+        "status": "success" if vector_count > 0 else "empty",
+        "message": "PgVectorStore is live and queried directly from PostgreSQL.",
         "vector_count": vector_count,
-        "persist_dir": rag.vectorstore.persist_dir,
+        "vector_backend": "pgvector",
     }
+
+
+@app.get("/sessions")
+def list_sessions(limit: int = 50):
+    store = _get_store()
+    return {"sessions": store.list_sessions(limit=limit)}
+
+
+@app.post("/sessions")
+def create_session(req: Optional[SessionCreateRequest] = None):
+    store = _get_store()
+    title = req.title if req else None
+    session = store.create_session(title=title)
+    return {"session": session}
+
+
+@app.get("/sessions/{session_id}")
+def get_session(session_id: str):
+    store = _get_store()
+    coord = _get_coordinator()
+    session = store.get_session(session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found.")
+    session_state = coord.get_session_state(session_id)
+    return {
+        "session": session,
+        **session_state,
+    }
+
+
+@app.patch("/sessions/{session_id}")
+def rename_session(session_id: str, req: SessionRenameRequest):
+    store = _get_store()
+    updated = store.update_session(session_id=session_id, title=req.title)
+    if updated is None:
+        raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found.")
+    return {"session": updated}
+
+
+@app.delete("/sessions/{session_id}")
+def delete_session(session_id: str):
+    store = _get_store()
+    if not store.delete_session(session_id):
+        raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found.")
+    return {"status": "deleted", "session_id": session_id}
+
+
+@app.get("/sessions/{session_id}/checkpoints")
+def list_session_checkpoints(session_id: str, limit: int = 50):
+    store = _get_store()
+    coord = _get_coordinator()
+    if store.get_session(session_id) is None:
+        raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found.")
+    checkpoints = coord.list_checkpoints(session_id=session_id, limit=limit)
+    return {"session_id": session_id, "checkpoints": checkpoints}
+
+
+@app.post("/sessions/{session_id}/checkpoints/{checkpoint_id}/restore")
+def restore_session_checkpoint(session_id: str, checkpoint_id: str):
+    store = _get_store()
+    coord = _get_coordinator()
+    if store.get_session(session_id) is None:
+        raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found.")
+    try:
+        restored = coord.restore_checkpoint(session_id=session_id, checkpoint_id=checkpoint_id)
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    return restored
+
+
+@app.post("/sessions/{session_id}/checkpoints/{checkpoint_id}/fork")
+def fork_session_checkpoint(
+    session_id: str,
+    checkpoint_id: str,
+    req: Optional[ForkRequest] = None,
+):
+    coord = _get_coordinator()
+    title = req.title if req else None
+    try:
+        forked = coord.fork_checkpoint(session_id=session_id, checkpoint_id=checkpoint_id, title=title)
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    return forked
 
 
 @app.post("/chat", response_model=ChatResponse)
@@ -308,27 +525,31 @@ def chat(req: ChatRequest):
     rag = _get_synced_rag()
     if rag is None:
         raise HTTPException(status_code=503, detail="Model is still loading, try again shortly.")
-    if rag.vectorstore.index is None:
-        raise HTTPException(status_code=503, detail="Vector store is empty. Add files to S3 and rebuild.")
+    if not rag.vectorstore.is_ready():
+        raise HTTPException(status_code=503, detail="Vector store is empty. Add files to S3 and sync.")
 
-    results = rag.vectorstore.query(req.message, top_k=req.top_k)
-    hits = [r for r in results if r["metadata"] and r["metadata"].get("text")]
-    if not hits:
-        return ChatResponse(answer="I couldn't find anything relevant in the study material.", sources=[])
-
-    context = "\n\n---\n\n".join(h["metadata"]["text"] for h in hits)
-
-    messages = [("system", SYSTEM_PROMPT)]
-    for m in req.history[-MAX_HISTORY_TURNS:]:
-        messages.append(("human" if m.role == "user" else "ai", m.content))
-    messages.append(("human", f"Context:\n{context}\n\nQuestion: {req.message}"))
+    coord = _get_coordinator()
+    seed_history = [{"role": m.role, "content": m.content} for m in req.history] if req.history else None
 
     try:
-        response = rag.llm.invoke(messages)
+        result = coord.run_turn(
+            session_id=req.session_id,
+            message=req.message,
+            top_k=req.top_k,
+            checkpoint_id=req.checkpoint_id,
+            seed_history=seed_history,
+        )
     except Exception as e:
-        raise HTTPException(status_code=502, detail=f"LLM call failed: {e}")
+        raise HTTPException(status_code=502, detail=f"Chat execution failed: {e}")
 
     sources = [
-        Source(text=h["metadata"]["text"][:400], distance=float(h["distance"])) for h in hits
+        Source(text=s["text"][:400], distance=float(s["distance"]))
+        for s in result.get("sources", [])
     ]
-    return ChatResponse(answer=response.content, sources=sources)
+    return ChatResponse(
+        session_id=result["session_id"],
+        checkpoint_id=result.get("checkpoint_id"),
+        standalone_query=result.get("standalone_query"),
+        answer=result["answer"],
+        sources=sources,
+    )

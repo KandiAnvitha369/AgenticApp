@@ -15,6 +15,7 @@ services:
       - ssc-net
 
   backend:
+    build: ./backend
     image: sscchatbot:latest
     container_name: ssc-chatbot-backend
     ports:
@@ -25,6 +26,8 @@ services:
       EMBEDDING_SERVICE_URL: "http://embedding-service:8001"
       FAISS_PERSIST_DIR: "/mnt/efs/faiss_store"
       BUILD_INDEX_ON_STARTUP: "false"
+      CHECKPOINT_BACKEND: "postgres"
+      DATABASE_URL: "${DATABASE_URL:-postgresql://user:password@host.docker.internal:5432/personaldb}"
       CORS_ORIGINS: "http://localhost,http://localhost:3000,http://localhost:5173,http://127.0.0.1"
       ENV: "production"
     volumes:
@@ -38,13 +41,14 @@ services:
       - ssc-net
 
   consumer:
+    build: ./consumer
     image: sscconsumer:latest
     container_name: ssc-sqs-consumer
     env_file:
       - ./consumer/.env
     environment:
       EMBEDDING_SERVICE_URL: "http://embedding-service:8001"
-      FAISS_PERSIST_DIR: "/mnt/efs/faiss_store"
+      DATABASE_URL: "${DATABASE_URL:-postgresql://user:password@host.docker.internal:5432/personaldb}"
       SQS_STAGING_DIR: "/app/data/sqs_staging"
       ENV: "production"
     volumes:
@@ -58,6 +62,10 @@ services:
       - ssc-net
 
   frontend:
+    build:
+      context: ./frontend
+      args:
+        VITE_API_URL: ${VITE_API_URL:-http://localhost:8000}
     image: sscchatbotfrontend:latest
     container_name: ssc-chatbot-frontend
     ports:

@@ -1,6 +1,10 @@
 # ── LangChain stack (only used modules; langchain-core is installed transitively) ──
 langchain-community
 langchain-text-splitters
+langgraph
+langgraph-checkpoint-postgres
+psycopg[binary]
+psycopg-pool
 
 # ── AWS: Bedrock LLM + S3 ─────────────────────────────────────────────────────
 langchain-aws
@@ -10,8 +14,8 @@ boto3
 pypdf
 cryptography  # Required by pypdf for AES-encrypted PDF streams
 
-# ── Vector store ──────────────────────────────────────────────────────────────
-faiss-cpu
+# ── Vector store (PostgreSQL + pgvector) ─────────────────────────────────────
+numpy
 
 # ── Web API ───────────────────────────────────────────────────────────────────
 fastapi

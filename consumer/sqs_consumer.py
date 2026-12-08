@@ -13,10 +13,10 @@ from dotenv import load_dotenv
 
 try:
     from consumer.loader import load_file
-    from consumer.vectorstore import FaissVectorStore
+    from consumer.vectorstore import PgVectorStore, compute_file_hash
 except ImportError:
     from loader import load_file
-    from vectorstore import FaissVectorStore
+    from vectorstore import PgVectorStore, compute_file_hash
 
 # Load consumer-specific environment variables strictly from consumer/.env
 _here = Path(__file__).resolve().parent
@@ -63,8 +63,9 @@ class SQSConsumer:
         self,
         queue_url: Optional[str] = None,
         region_name: Optional[str] = None,
-        vectorstore: Optional[FaissVectorStore] = None,
+        vectorstore: Optional[PgVectorStore] = None,
         persist_dir: Optional[str] = None,
+        database_url: Optional[str] = None,
     ):
         self.region_name = region_name or DEFAULT_REGION
         self.sqs = get_sqs_client(self.region_name)
@@ -82,10 +83,13 @@ class SQSConsumer:
             except ClientError as e:
                 print(f"[WARN] Could not find queue '{queue_name}' automatically: {e}")
 
-        # Vector store instance (supports FAISS_PERSIST_DIR for shared Amazon EFS mount)
-        target_persist_dir = persist_dir or os.getenv("FAISS_PERSIST_DIR", "faiss_store")
-        self.vectorstore = vectorstore or FaissVectorStore(persist_dir=target_persist_dir)
-        self.vectorstore.load()
+        # Vector store instance (PostgreSQL + pgvector)
+        target_persist_dir = persist_dir or os.getenv("FAISS_PERSIST_DIR", "pgvector")
+        self.vectorstore = vectorstore or PgVectorStore(
+            persist_dir=target_persist_dir,
+            database_url=database_url,
+        )
+        vec_count = self.vectorstore.count_vectors()
 
         # Temporary download staging directory
         staging_env = os.getenv("SQS_STAGING_DIR")
@@ -95,7 +99,7 @@ class SQSConsumer:
             self.staging_dir = _here / "data" / "sqs_staging"
         self.staging_dir.mkdir(parents=True, exist_ok=True)
 
-        print(f"[INFO] SQS Consumer initialized for queue: {self.queue_url} (vector store: {self.vectorstore.persist_dir})")
+        print(f"[INFO] SQS Consumer initialized for queue: {self.queue_url} (pgvector chunks: {vec_count})")
 
     def _parse_message_body(self, raw_body: str) -> Optional[Dict[str, str]]:
         """
@@ -156,22 +160,48 @@ class SQSConsumer:
         local_target_path = self.staging_dir / safe_filename
 
         try:
-            # 1. Download file directly from S3
+            # 1. Download file directly from S3 and compute SHA-256
             print(f"[INFO] Downloading s3://{bucket}/{key} to {local_target_path}...")
             self.s3.download_file(bucket, key, str(local_target_path))
 
-            # 2. Extract documents and pages
+            size_bytes = local_target_path.stat().st_size
+            file_hash = compute_file_hash(local_target_path)
+
+            # 2. Idempotency check: skip if exact same file_hash is already indexed for this key
+            existing = self.vectorstore.get_document_by_key(key)
+            if (
+                existing is not None
+                and existing.get("status") == "indexed"
+                and existing.get("file_hash") == file_hash
+            ):
+                print(
+                    f"[INFO] Idempotency check: '{key}' (SHA-256 {file_hash[:12]}...) is already indexed. Skipping."
+                )
+                self._delete_message(receipt_handle)
+                return True
+
+            # 3. Extract documents and pages
             print(f"[INFO] Extracting text from {local_target_path}...")
             docs = load_file(local_target_path)
             if not docs:
                 print(f"[WARN] No readable text found in {local_target_path}")
             else:
-                # 3. Add to Faiss vector store
-                print(f"[INFO] Indexing {len(docs)} documents into FAISS vector store...")
-                self.vectorstore.add_documents(docs)
-                print(f"[SUCCESS] Successfully indexed '{key}' into vector database!")
+                # 4. Incremental chunk-level sync into PostgreSQL pgvector
+                print(f"[INFO] Syncing {len(docs)} pages/sections for '{key}' into pgvector...")
+                stats = self.vectorstore.sync_document_chunks(
+                    s3_key=key,
+                    filename=safe_filename,
+                    file_hash=file_hash,
+                    size_bytes=size_bytes,
+                    raw_documents=docs,
+                )
+                print(
+                    f"[SUCCESS] Synced '{key}': total={stats['total_chunks']}, "
+                    f"reused={stats['reused_chunks']}, embedded={stats['embedded_chunks']}, "
+                    f"deleted={stats['deleted_chunks']}"
+                )
 
-            # 4. Delete message from SQS on success
+            # 5. Delete message from SQS on success
             self._delete_message(receipt_handle)
             return True
 
