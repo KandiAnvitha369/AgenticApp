@@ -39,7 +39,8 @@
       "secrets": [
         { "name": "S3_BUCKET_NAME", "valueFrom": "arn:aws:ssm:ap-southeast-2:377074487303:parameter/rag-chatbot/S3_BUCKET_NAME" },
         { "name": "SQS_QUEUE_URL",  "valueFrom": "arn:aws:ssm:ap-southeast-2:377074487303:parameter/rag-chatbot/SQS_QUEUE_URL" },
-        { "name": "SQS_QUEUE_NAME", "valueFrom": "arn:aws:ssm:ap-southeast-2:377074487303:parameter/rag-chatbot/SQS_QUEUE_NAME" }
+        { "name": "SQS_QUEUE_NAME", "valueFrom": "arn:aws:ssm:ap-southeast-2:377074487303:parameter/rag-chatbot/SQS_QUEUE_NAME" },
+        { "name": "DATABASE_URL",   "valueFrom": "arn:aws:ssm:ap-southeast-2:377074487303:parameter/rag-chatbot/DATABASE_URL" }
       ],
       "mountPoints": [
         {

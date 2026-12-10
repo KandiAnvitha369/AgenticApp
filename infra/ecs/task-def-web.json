@@ -39,6 +39,7 @@
         { "name": "EMBEDDING_DIMS",         "value": "384" },
         { "name": "FAISS_PERSIST_DIR",      "value": "/mnt/efs/faiss_store" },
         { "name": "BUILD_INDEX_ON_STARTUP", "value": "false" },
+        { "name": "CHECKPOINT_BACKEND",     "value": "postgres" },
         { "name": "CORS_ORIGINS",           "value": "*" },
         { "name": "ENV",                    "value": "production" },
         { "name": "PYTHONPATH",             "value": "/app/src" },
@@ -46,7 +47,8 @@
       ],
       "secrets": [
         { "name": "ADMIN_API_KEY",  "valueFrom": "arn:aws:ssm:ap-southeast-2:377074487303:parameter/rag-chatbot/ADMIN_API_KEY" },
-        { "name": "S3_BUCKET_NAME", "valueFrom": "arn:aws:ssm:ap-southeast-2:377074487303:parameter/rag-chatbot/S3_BUCKET_NAME" }
+        { "name": "S3_BUCKET_NAME", "valueFrom": "arn:aws:ssm:ap-southeast-2:377074487303:parameter/rag-chatbot/S3_BUCKET_NAME" },
+        { "name": "DATABASE_URL",   "valueFrom": "arn:aws:ssm:ap-southeast-2:377074487303:parameter/rag-chatbot/DATABASE_URL" }
       ],
       "mountPoints": [
         {
